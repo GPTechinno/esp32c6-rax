@@ -1,0 +1,19 @@
+[package]
+name = "esp32c6-rax"
+version = "0.1.0"
+edition = "2024"
+description = "ESP32-C6 SoC emulator: rax's RISC-V core as the C6's RV32IMAC high-power core with the memory map, the flash behind its MMU and the peripheral models"
+license = "MIT OR Apache-2.0"
+authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
+readme = "README.md"
+keywords = ["esp32c6", "espressif", "emulator", "risc-v"]
+categories = ["emulators", "embedded", "simulation"]
+
+[dependencies]
+# rax at a commit of the fork's `feat/cortex-m-blocks` branch (its RISC-V core is upstream's);
+# a version replaces it once rax is on crates.io
+rax = { git = "https://github.com/Georges760/rax", rev = "b7fdf494bef35db38313f8bcaf00686ce5b05325", default-features = false }
+goblin = "0.10"
+
+[dev-dependencies]
+defmt-decoder = "1.2"
