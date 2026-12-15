@@ -1,6 +1,7 @@
 //! The peripherals and their place in the memory map: the high-power
 //! peripherals from 0x6000_0000, the low-power ones from 0x600B_0000, the
-//! CPU's PLIC registers at 0x2000_1000.
+//! CPU's PLIC registers at 0x2000_1000 and the CLINT's MSIP at 0x2000_1800
+//! (the machine software interrupt, which the core takes).
 //!
 //! Modelled: the interrupt matrix and priorities ([`intc`]), SYSTIMER,
 //! TIMG0 and TIMG1, the clocks (PCR, the analog I2C master), the USB
@@ -93,6 +94,8 @@ pub mod source {
 
 pub const CLINT: u32 = 0x2000_0000;
 pub const PLIC_MX: u32 = 0x2000_1000;
+/// The CLINT's MSIP: bit 0 raises the core's machine software interrupt.
+pub const CLINT_MSIP: u32 = CLINT + 0x1800;
 pub const UART0: u32 = 0x6000_0000;
 pub const UART1: u32 = 0x6000_1000;
 pub const SPI0: u32 = 0x6000_2000;
@@ -155,6 +158,8 @@ pub struct Peripherals {
     pub gdma: Gdma,
     pub rmt: Rmt,
     pub i2c0: I2c,
+    /// The CLINT's MSIP.
+    pub msip: bool,
     spi2_device: Option<Box<dyn SpiDevice>>,
     spi2_transfer: Option<SpiTransfer>,
     lp_timer_latch: u64,
@@ -179,6 +184,7 @@ impl Peripherals {
             gdma: Gdma::new(),
             rmt: Rmt::new(),
             i2c0: I2c::new(),
+            msip: false,
             spi2_device: None,
             spi2_transfer: None,
             lp_timer_latch: 0,
@@ -262,6 +268,7 @@ impl Peripherals {
     fn read_word(&mut self, a: u32, now: u64) -> Option<u32> {
         Some(match a {
             a if (PLIC_MX..PLIC_MX + 0x400).contains(&a) => self.intc.plic_read(a - PLIC_MX),
+            CLINT_MSIP => u32::from(self.msip),
             a if (UART0..UART0 + 0x1000).contains(&a) => self.uart[0].read(a - UART0),
             a if (UART1..UART1 + 0x1000).contains(&a) => self.uart[1].read(a - UART1),
             a if (RMT..RMT + 0x1000).contains(&a) => self.rmt.read(a - RMT),
@@ -316,6 +323,7 @@ impl Peripherals {
             a if (PLIC_MX..PLIC_MX + 0x400).contains(&a) => {
                 self.intc.plic_write(a - PLIC_MX, value)
             }
+            CLINT_MSIP => self.msip = value & 1 != 0,
             a if (UART0..UART0 + 0x1000).contains(&a) => self.uart[0].write(a - UART0, value),
             a if (UART1..UART1 + 0x1000).contains(&a) => self.uart[1].write(a - UART1, value),
             a if (RMT..RMT + 0x1000).contains(&a) => self.rmt.write(a - RMT, value, now, clock.rmt),

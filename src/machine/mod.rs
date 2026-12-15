@@ -21,7 +21,10 @@
 //! The core's interrupts are the C6's: its 31 lines from the interrupt
 //! matrix, taken when MSTATUS.MIE is set (MIE's bits are not looked at),
 //! with mcause = 0x8000_0000 | line, MPIE, MIE and MPP as for any trap, the
-//! PC at MTVEC's base plus 4 × line in vectored mode. The custom CSRs (the
+//! PC at MTVEC's base plus 4 × line in vectored mode; and the machine
+//! software interrupt (the CLINT's MSIP), taken as interrupt 3 when
+//! MSTATUS.MIE and MIE.MSIE are set, below any line the matrix has pending
+//! (PLIC_MX's threshold does not mask it). The custom CSRs (the
 //! performance counters 0x7E0-0x7E2 and their user views 0x800-0x802) keep
 //! what is written, the cycle counters (0x7E2, 0x802) counting the core's
 //! cycles.
@@ -66,6 +69,11 @@ const MTVEC: u16 = 0x305;
 const MEPC: u16 = 0x341;
 const MCAUSE: u16 = 0x342;
 const MTVAL: u16 = 0x343;
+const MIE: u16 = 0x304;
+/// MIE.MSIE, the machine software interrupt's enable.
+const MIE_MSIE: u64 = 1 << 3;
+/// The machine software interrupt's cause.
+const MSI_CAUSE: u64 = 3;
 const MSTATUS_MIE: u64 = 1 << 3;
 const MSTATUS_MPIE: u64 = 1 << 7;
 const MSTATUS_MPP: u64 = 3 << 11;
@@ -113,6 +121,8 @@ pub struct Esp32c6 {
     next_event: Option<u64>,
     /// The CPU line pending, if any.
     pending: Option<u32>,
+    /// The CLINT's machine software interrupt is pending.
+    msip: bool,
     /// One cycle of the CPU clock, picoseconds.
     cycle: u64,
     entry: u32,
@@ -257,6 +267,7 @@ impl Esp32c6 {
             now: 0,
             next_event: None,
             pending: None,
+            msip: false,
             cycle: Freqs::period(crate::devices::clocks::XTAL_HZ),
             entry,
             instructions: 0,
@@ -286,9 +297,10 @@ impl Esp32c6 {
             .memory_mut()
             .write(u64::from(ROM_TICKS_PER_US), &40u32.to_le_bytes());
         let _ = self.cpu.csr_write(MSTATUS, MSTATUS_MIE);
-        let _ = self.cpu.csr_write(0x304, 0);
+        let _ = self.cpu.csr_write(MIE, 0);
         self.cpu.set_pc(u64::from(self.entry));
         self.pending = None;
+        self.msip = false;
         self.service();
     }
 
@@ -336,7 +348,7 @@ impl Esp32c6 {
             let target = self.next_event.map_or(end, |t| t.clamp(self.now + 1, end));
             let mut slice = 0;
             while self.now < target && slice < SLICE {
-                if self.pending.is_some() {
+                if self.pending.is_some() || self.msip {
                     self.take_interrupt();
                 }
                 let pc = self.pc();
@@ -344,7 +356,7 @@ impl Esp32c6 {
                 match self.step(pc) {
                     RiscVExit::Continue => {}
                     RiscVExit::Wfi => {
-                        if self.pending.is_none() {
+                        if self.pending.is_none() && !self.msi_enabled() {
                             self.tick();
                             self.sleep(target);
                             break;
@@ -455,16 +467,24 @@ impl Esp32c6 {
         self.cpu.set_pc(vector);
     }
 
-    /// Takes the pending line if MSTATUS.MIE allows.
+    /// The machine software interrupt is pending and MIE.MSIE lets it in.
+    fn msi_enabled(&self) -> bool {
+        self.msip && self.cpu.csr_read(MIE).unwrap_or(0) & MIE_MSIE != 0
+    }
+
+    /// Takes the pending line, else the machine software interrupt, if
+    /// MSTATUS.MIE allows.
     fn take_interrupt(&mut self) {
-        let (Some(line), Ok(mstatus)) = (self.pending, self.cpu.csr_read(MSTATUS)) else {
-            return;
-        };
-        if mstatus & MSTATUS_MIE == 0 {
+        if self.cpu.csr_read(MSTATUS).unwrap_or(0) & MSTATUS_MIE == 0 {
             return;
         }
+        let cause = match self.pending {
+            Some(line) => u64::from(line),
+            None if self.msi_enabled() => MSI_CAUSE,
+            None => return,
+        };
         let pc = self.cpu.pc();
-        self.enter_trap(u64::from(line), 0, pc, true);
+        self.enter_trap(cause, 0, pc, true);
         self.interrupts += 1;
     }
 
@@ -487,6 +507,7 @@ impl Esp32c6 {
         };
         self.next_event = p.update(self.now, &mut dma);
         self.pending = p.pending_line();
+        self.msip = p.msip;
         self.cycle = Freqs::period(p.freqs().cpu);
         drop(p);
         for csr in PCCR {

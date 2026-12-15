@@ -64,7 +64,9 @@ cargo run --release --example run -- --ms 3500 --i2c-regs 0x50 --emc2103 \
 
 writes two registers at 0x50 and reads them back, reads at 0x51 where no device answers (a NACK
 of the address), then hands the bus to the `emc2103` driver, which identifies the EMC2103 at 0x2E
-and reads its three temperatures every second, all on I2C0's interrupts at 100 kHz.
+and reads its three temperatures every second, all on I2C0's interrupts at 100 kHz; esp-rtos
+switches its tasks through the machine software interrupt, so the core sleeps between them: 3.5 s
+of virtual time in 0.02 s, 100 % asleep.
 
 ## What is modelled
 
@@ -72,7 +74,10 @@ and reads its three temperatures every second, all on I2C0's interrupts at 100 k
   the CPU clock per instruction, WFI sleeping to the next event. Each instruction is decoded once:
   the decoded instructions of the ROM, the flash and the RAM holding code are kept, and forgotten
   when that RAM is written or the MMU changes. The C6's interrupts: its 31 lines, taken when
-  MSTATUS.MIE is set, mcause = 0x8000_0000 | line, vectored through MTVEC. The custom CSRs (the
+  MSTATUS.MIE is set, mcause = 0x8000_0000 | line, vectored through MTVEC; and the machine software
+  interrupt (the CLINT's MSIP, at 0x2000_1800), taken as interrupt 3 when MSTATUS.MIE and MIE.MSIE
+  are set, below any pending line, PLIC_MX's threshold not masking it (esp-hal 1.3 switches
+  esp-rtos's tasks through it). The custom CSRs (the
   performance counters) keep what is written, the cycle counters counting the core's cycles. MIE's
   bits are not looked at; the cycle and instret CSRs do not count.
 - **Memory**: the ROM at 0x4000_0000, the 512 KB of high-power SRAM at 0x4080_0000, the 16 KB of
