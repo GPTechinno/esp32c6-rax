@@ -5,7 +5,8 @@
 //! Modelled: the interrupt matrix and priorities ([`intc`]), SYSTIMER,
 //! TIMG0 and TIMG1, the clocks (PCR, the analog I2C master), the USB
 //! Serial/JTAG port, UART0 and UART1 (sending), GPIO and IO MUX, SPI2 and
-//! the GDMA, the RMT (sending). The flash's MMU (SPI0's MMU registers) is
+//! the GDMA, the RMT (sending), the I2C controller with the devices on its
+//! bus ([`i2c`]). The flash's MMU (SPI0's MMU registers) is
 //! the bus's ([`crate::machine`]). The other peripherals are registers that
 //! keep what is written, with a few reset values the firmware waits for;
 //! the first access to each is reported ([`Peripherals::take_log`]), with
@@ -17,6 +18,7 @@
 pub mod clocks;
 pub mod gdma;
 pub mod gpio;
+pub mod i2c;
 pub mod intc;
 pub mod regfile;
 pub mod rmt;
@@ -32,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use clocks::{Clocks, Freqs};
 use gdma::{Gdma, Pulled};
 use gpio::Gpio;
+use i2c::I2c;
 use intc::Intc;
 use regfile::{RegFile, sub_read, sub_write};
 use rmt::Rmt;
@@ -78,6 +81,7 @@ pub mod source {
     pub const GPIO: u32 = 30;
     pub const USB_DEVICE: u32 = 48;
     pub const RMT: u32 = 49;
+    pub const I2C_EXT0: u32 = 50;
     pub const TG0_T0: u32 = 51;
     pub const TG0_WDT: u32 = 53;
     pub const TG1_T0: u32 = 54;
@@ -92,6 +96,7 @@ pub const PLIC_MX: u32 = 0x2000_1000;
 pub const UART0: u32 = 0x6000_0000;
 pub const UART1: u32 = 0x6000_1000;
 pub const SPI0: u32 = 0x6000_2000;
+pub const I2C0: u32 = 0x6000_4000;
 pub const RMT: u32 = 0x6000_6000;
 pub const TIMG0: u32 = 0x6000_8000;
 pub const TIMG1: u32 = 0x6000_9000;
@@ -107,6 +112,9 @@ pub const I2C_ANA_MST: u32 = 0x600A_F800;
 pub const LP_CLKRST: u32 = 0x600B_0400;
 pub const LP_TIMER: u32 = 0x600B_0C00;
 pub const INTPRI: u32 = 0x600C_5000;
+
+/// The I2C controller's DATA register, its FIFO.
+const I2C_DATA: u32 = 0x1C;
 
 /// The RC slow clock that the LP timer counts, Hz.
 const LP_TIMER_HZ: u64 = 136_000;
@@ -146,6 +154,7 @@ pub struct Peripherals {
     pub spi2: Spi,
     pub gdma: Gdma,
     pub rmt: Rmt,
+    pub i2c0: I2c,
     spi2_device: Option<Box<dyn SpiDevice>>,
     spi2_transfer: Option<SpiTransfer>,
     lp_timer_latch: u64,
@@ -169,6 +178,7 @@ impl Peripherals {
             spi2: Spi::new(),
             gdma: Gdma::new(),
             rmt: Rmt::new(),
+            i2c0: I2c::new(),
             spi2_device: None,
             spi2_transfer: None,
             lp_timer_latch: 0,
@@ -195,6 +205,8 @@ impl Peripherals {
         self.spi2.reset();
         self.gdma.reset();
         self.rmt.reset();
+        self.i2c0.reset();
+        self.i2c0.set_clock(self.clocks.freqs().i2c0);
         self.spi2_transfer = None;
         self.others = RegFile::with(RESETS);
     }
@@ -225,6 +237,7 @@ impl Peripherals {
         set(source::GPIO, self.gpio.irq());
         set(source::USB_DEVICE, self.usb_serial_jtag.irq());
         set(source::RMT, self.rmt.irq());
+        set(source::I2C_EXT0, self.i2c0.irq());
         let [t0, w0] = self.timg[0].irqs();
         let [t1, w1] = self.timg[1].irqs();
         set(source::TG0_T0, t0);
@@ -252,6 +265,7 @@ impl Peripherals {
             a if (UART0..UART0 + 0x1000).contains(&a) => self.uart[0].read(a - UART0),
             a if (UART1..UART1 + 0x1000).contains(&a) => self.uart[1].read(a - UART1),
             a if (RMT..RMT + 0x1000).contains(&a) => self.rmt.read(a - RMT),
+            a if (I2C0..I2C0 + 0x1000).contains(&a) => self.i2c0.read(a - I2C0),
             a if (TIMG0..TIMG0 + 0x1000).contains(&a) => self.timg[0].read(a - TIMG0),
             a if (TIMG1..TIMG1 + 0x1000).contains(&a) => self.timg[1].read(a - TIMG1),
             a if (SYSTIMER..SYSTIMER + 0x1000).contains(&a) => self.systimer.read(a - SYSTIMER),
@@ -305,6 +319,7 @@ impl Peripherals {
             a if (UART0..UART0 + 0x1000).contains(&a) => self.uart[0].write(a - UART0, value),
             a if (UART1..UART1 + 0x1000).contains(&a) => self.uart[1].write(a - UART1, value),
             a if (RMT..RMT + 0x1000).contains(&a) => self.rmt.write(a - RMT, value, now, clock.rmt),
+            a if (I2C0..I2C0 + 0x1000).contains(&a) => self.i2c0.write(a - I2C0, value, now),
             a if (TIMG0..TIMG0 + 0x1000).contains(&a) => self.timg[0].write(a - TIMG0, value, now),
             a if (TIMG1..TIMG1 + 0x1000).contains(&a) => self.timg[1].write(a - TIMG1, value, now),
             a if (SYSTIMER..SYSTIMER + 0x1000).contains(&a) => {
@@ -325,6 +340,11 @@ impl Peripherals {
                 let freqs = self.freqs();
                 for (t, hz) in self.timg.iter_mut().zip(freqs.timg) {
                     t.set_source(hz, now);
+                }
+                self.i2c0.set_clock(freqs.i2c0);
+                // a controller held in reset stays at its reset state
+                if self.clocks.i2c0_in_reset() {
+                    self.i2c0.reset();
                 }
             }
             a if (I2C_ANA_MST..I2C_ANA_MST + 0x800).contains(&a) => {
@@ -364,7 +384,7 @@ impl Peripherals {
 
     /// A FIFO register, which a narrow write fills with the byte written.
     fn is_fifo(a: u32) -> bool {
-        a == USB_DEVICE || a == UART0 || a == UART1
+        a == USB_DEVICE || a == UART0 || a == UART1 || a == I2C0 + I2C_DATA
     }
 
     /// A read of `size` bytes at `address`; `None` if nothing is there.
@@ -480,6 +500,7 @@ impl Peripherals {
             t.update(now);
         }
         self.rmt.update(now);
+        self.i2c0.update(now);
         if self.spi2.busy_until.is_some_and(|end| end <= now) {
             self.finish_spi2(mem);
         }
@@ -493,6 +514,7 @@ impl Peripherals {
             self.timg[0].next_event(now),
             self.timg[1].next_event(now),
             self.rmt.next_event(),
+            self.i2c0.next_event(),
             self.spi2.busy_until,
         ]
         .into_iter()

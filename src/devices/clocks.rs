@@ -1,6 +1,7 @@
 //! The clocks: PCR (0x6009_6000), whose SYSCLK, CPU, AHB and APB dividers
 //! give the core's clock, and whose clock selections and dividers give the
-//! timer groups', the SPI controller's and the RMT's; and the analog I2C
+//! timer groups', the SPI controller's, the RMT's and the I2C controller's
+//! (whose reset PCR also holds); and the analog I2C
 //! master (I2C_ANA_MST, 0x600A_F800), through which the firmware sets up
 //! the PLL: its transfers end at once, the registers of the analog blocks
 //! behind it keep what is written, and the PLL's calibration is done.
@@ -19,6 +20,10 @@ pub const RC_FAST_HZ: u64 = 17_500_000;
 pub const PLL_F80M_HZ: u64 = 80_000_000;
 
 const SPI2_CLKM_CONF: u32 = 0xC4;
+const I2C0_CONF: u32 = 0x20;
+const I2C_SCLK_CONF: u32 = 0x24;
+/// I2C0_CONF's I2C0_RST_EN.
+const I2C0_RST_EN: u32 = 1 << 1;
 const RMT_SCLK_CONF: u32 = 0x30;
 const TIMG0_TIMER_CLK_CONF: u32 = 0x40;
 const TIMG1_TIMER_CLK_CONF: u32 = 0x4C;
@@ -43,6 +48,8 @@ pub struct Freqs {
     pub spi2: u64,
     /// The RMT's clock after its fractional divider.
     pub rmt: u64,
+    /// The I2C controller's clock after its fractional divider.
+    pub i2c0: u64,
 }
 
 impl Freqs {
@@ -71,6 +78,8 @@ fn pcr_resets() -> RegFile {
         (TIMG0_TIMER_CLK_CONF, 0x0040_0000),
         (TIMG1_TIMER_CLK_CONF, 0x0040_0000),
         (SPI2_CLKM_CONF, 0x0040_0000),
+        (I2C0_CONF, 0x01),
+        (I2C_SCLK_CONF, 0x0040_0000),
         (SYSCLK_CONF, 0x2800_0200),
         (AHB_FREQ_CONF, 0x0300),
         // SYSCLK_FREQ_QUERY_0
@@ -141,6 +150,25 @@ impl Clocks {
         } else {
             rmt_source / num
         };
+        // I2C: SCLK_SEL (bit 20) 0 the crystal, 1 RC_FAST, divided by
+        // DIV_NUM + 1 + DIV_A / DIV_B (DIV_NUM bits 19:12, DIV_B bits 11:6,
+        // DIV_A bits 5:0)
+        let i2c_conf = self.pcr.get(I2C_SCLK_CONF);
+        let i2c_source = if i2c_conf & (1 << 20) != 0 {
+            RC_FAST_HZ
+        } else {
+            XTAL_HZ
+        };
+        let num = u64::from((i2c_conf >> 12) & 0xFF) + 1;
+        let (a, b) = (
+            u64::from(i2c_conf & 0x3F),
+            u64::from((i2c_conf >> 6) & 0x3F),
+        );
+        let i2c0 = if a != 0 && b != 0 {
+            i2c_source * b / (num * b + a)
+        } else {
+            i2c_source / num
+        };
         Freqs {
             cpu,
             ahb,
@@ -151,7 +179,13 @@ impl Clocks {
             ],
             spi2,
             rmt,
+            i2c0,
         }
+    }
+
+    /// Whether PCR holds the I2C controller in reset.
+    pub fn i2c0_in_reset(&self) -> bool {
+        self.pcr.get(I2C0_CONF) & I2C0_RST_EN != 0
     }
 
     pub fn pcr_read(&self, offset: u32) -> u32 {
@@ -214,6 +248,21 @@ mod tests {
         clocks.pcr_write(AHB_FREQ_CONF, 3 << 8);
         let f = clocks.freqs();
         assert_eq!((f.cpu, f.ahb, f.apb), (160_000_000, 40_000_000, 40_000_000));
+    }
+
+    #[test]
+    fn the_i2c_clock_follows_its_selection_and_divider() {
+        let mut clocks = Clocks::new();
+        assert_eq!(clocks.freqs().i2c0, XTAL_HZ);
+        assert!(!clocks.i2c0_in_reset());
+        // SCLK_EN, RC_FAST, DIV_NUM = 1
+        clocks.pcr_write(I2C_SCLK_CONF, (1 << 22) | (1 << 20) | (1 << 12));
+        assert_eq!(clocks.freqs().i2c0, RC_FAST_HZ / 2);
+        // the crystal, DIV_NUM = 1, DIV_A / DIV_B = 1 / 2: 40 MHz / 2.5
+        clocks.pcr_write(I2C_SCLK_CONF, (1 << 22) | (1 << 12) | (2 << 6) | 1);
+        assert_eq!(clocks.freqs().i2c0, 16_000_000);
+        clocks.pcr_write(I2C0_CONF, 0x01 | I2C0_RST_EN);
+        assert!(clocks.i2c0_in_reset());
     }
 
     #[test]

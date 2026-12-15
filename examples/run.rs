@@ -4,12 +4,21 @@
 //! what SPI2 and the RMT sent, the pins.
 //!
 //! cargo run --release --example run -- [--rom FILE] [--ms N] [--flash MB]
-//!     [--press PIN:MS] [--unmodelled] [--trace-mmio] ELF
+//!     [--press PIN:MS] [--i2c-regs ADDR]... [--emc2103] [--unmodelled]
+//!     [--trace-mmio] ELF
+//!
+//! `--i2c-regs` puts a device of 256 byte registers at a 7-bit address on
+//! I2C0; `--emc2103` puts the `emc2103` crate's model of an EMC2103-2 at
+//! 0x2E, its diodes at 35, 52.25 and 48.5 °C. Either prints each transfer on
+//! the bus.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use defmt_decoder::{DecodeError, Table};
+use emc2103::model::{Emc2103, ShdnSel, Straps, trip_set_celsius};
+use emc2103::{Channel, Product};
+use esp32c6_rax::devices::i2c::{I2cDevice, I2cEvent, Registers};
 use esp32c6_rax::devices::spi::SpiDevice;
 use esp32c6_rax::devices::usb_serial_jtag::{Chunk, Frames};
 use esp32c6_rax::{Config, Esp32c6, Event};
@@ -44,18 +53,84 @@ impl SpiDevice for Shared {
     }
 }
 
+/// The EMC2103 model, shared with the loop that advances it.
+struct SharedEmc(Arc<Mutex<Emc2103>>);
+
+impl I2cDevice for SharedEmc {
+    fn start(&mut self, read: bool) -> bool {
+        self.0.lock().unwrap().start(read)
+    }
+
+    fn write(&mut self, byte: u8) -> bool {
+        self.0.lock().unwrap().write(byte)
+    }
+
+    fn read(&mut self, ack: bool) -> u8 {
+        self.0.lock().unwrap().read(ack)
+    }
+
+    fn stop(&mut self) {
+        self.0.lock().unwrap().stop();
+    }
+}
+
+/// The EMC2103's SMBus address.
+const EMC2103_ADDRESS: u8 = 0x2E;
+
+/// The transfers on I2C0, a line from each START to its STOP.
+#[derive(Default)]
+struct I2cLines {
+    line: String,
+    transfers: u64,
+}
+
+impl I2cLines {
+    fn feed(&mut self, events: Vec<I2cEvent>, now_ms: f64) {
+        for e in events {
+            match e {
+                I2cEvent::Start { address, read, ack } => {
+                    if self.line.is_empty() {
+                        self.line = format!("{address:#04x}");
+                    }
+                    self.line += if read { " read" } else { " write" };
+                    if !ack {
+                        self.line += " (no ack)";
+                    }
+                }
+                I2cEvent::Write { byte, ack } => {
+                    self.line += &format!(" {byte:02x}");
+                    if !ack {
+                        self.line += " (no ack)";
+                    }
+                }
+                I2cEvent::Read { byte, .. } => self.line += &format!(" {byte:02x}"),
+                I2cEvent::Stop => {
+                    println!(
+                        "{now_ms:>10.3} ms  [i2c0] {}",
+                        std::mem::take(&mut self.line)
+                    );
+                    self.transfers += 1;
+                }
+            }
+        }
+    }
+}
+
 struct Options {
     rom: String,
     elf: String,
     ms: u64,
     flash_mb: usize,
     presses: Vec<(usize, u64)>,
+    i2c_regs: Vec<u8>,
+    emc2103: bool,
     unmodelled: bool,
     trace: bool,
 }
 
 fn usage() -> String {
-    "usage: run [--rom FILE] [--ms N] [--flash MB] [--press PIN:MS] [--unmodelled] [--trace-mmio] ELF"
+    "usage: run [--rom FILE] [--ms N] [--flash MB] [--press PIN:MS] [--i2c-regs ADDR]... \
+     [--emc2103] [--unmodelled] [--trace-mmio] ELF"
         .into()
 }
 
@@ -70,6 +145,8 @@ fn options() -> Result<Options, String> {
         ms: 1000,
         flash_mb: 4,
         presses: Vec::new(),
+        i2c_regs: Vec::new(),
+        emc2103: false,
         unmodelled: false,
         trace: false,
     };
@@ -88,6 +165,16 @@ fn options() -> Result<Options, String> {
                     ms.parse().map_err(|_| usage())?,
                 ));
             }
+            "--i2c-regs" => {
+                let v = value()?;
+                let address = match v.strip_prefix("0x") {
+                    Some(hex) => u8::from_str_radix(hex, 16),
+                    None => v.parse(),
+                }
+                .map_err(|_| usage())?;
+                o.i2c_regs.push(address & 0x7F);
+            }
+            "--emc2103" => o.emc2103 = true,
             "--unmodelled" => o.unmodelled = true,
             "--trace-mmio" => o.trace = true,
             "-h" | "--help" => return Err(usage()),
@@ -110,6 +197,32 @@ fn main() -> Result<(), String> {
     let probe = Arc::new(Mutex::new(Probe::default()));
     chip.periph().attach_spi2(Box::new(Shared(probe.clone())));
     chip.periph().trace = o.trace;
+    let emc = o.emc2103.then(|| {
+        let straps = Straps {
+            shdn_sel: ShdnSel::IntelExternal1,
+            trip_celsius: trip_set_celsius(None),
+        };
+        let mut emc = Emc2103::new(Product::EMC2103_2_4, straps);
+        emc.set_temperature(Channel::Internal, 35.0);
+        emc.set_temperature(Channel::External1, 52.25);
+        emc.set_temperature(Channel::External2, 48.5);
+        emc.set_diode_fault(Channel::External3, true);
+        Arc::new(Mutex::new(emc))
+    });
+    {
+        let mut p = chip.periph();
+        for &address in &o.i2c_regs {
+            p.i2c0.attach(address, Box::new(Registers::new()));
+        }
+        if let Some(emc) = &emc {
+            p.i2c0
+                .attach(EMC2103_ADDRESS, Box::new(SharedEmc(emc.clone())));
+        }
+        if !o.i2c_regs.is_empty() || emc.is_some() {
+            p.i2c0.log = Some(Vec::new());
+        }
+    }
+    let mut i2c = I2cLines::default();
 
     let table = Table::parse(&elf).ok().flatten();
     let mut decoder = table.as_ref().map(|t| t.new_stream_decoder());
@@ -127,15 +240,25 @@ fn main() -> Result<(), String> {
         }
         let event = chip.run_for(PS_PER_MS);
         let now_ms = chip.now() as f64 / PS_PER_MS as f64;
-        let (usb, uart, log, sent) = {
+        if let Some(emc) = &emc {
+            let mut emc = emc.lock().unwrap();
+            let ns = chip.now() / 1000;
+            let elapsed = ns.saturating_sub(emc.now());
+            emc.advance(elapsed);
+        }
+        let (usb, uart, log, sent, i2c_log) = {
             let mut p = chip.periph();
             (
                 p.usb_serial_jtag.take_output(),
                 p.uart[0].take_output(),
                 p.take_log(),
                 p.rmt.take_transmissions(),
+                p.i2c0.log.as_mut().map(std::mem::take),
             )
         };
+        if let Some(events) = i2c_log {
+            i2c.feed(events, now_ms);
+        }
         for chunk in frames.feed(&usb) {
             match (chunk, decoder.as_mut()) {
                 (Chunk::Text(t), _) => print!("{}", String::from_utf8_lossy(&t)),
@@ -229,6 +352,9 @@ fn main() -> Result<(), String> {
             "exception: pc {:#010x} mcause {} mtval {:#010x}",
             e.pc, e.cause, e.tval
         );
+    }
+    if !o.i2c_regs.is_empty() || emc.is_some() {
+        println!("I2C0: {} transfers", i2c.transfers);
     }
     let p = probe.lock().unwrap();
     println!("SPI2: {} transfers, {} bytes", p.transfers, p.bytes);

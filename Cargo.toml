@@ -14,6 +14,10 @@ categories = ["emulators", "embedded", "simulation"]
 # a version replaces it once rax is on crates.io
 rax = { git = "https://github.com/Georges760/rax", rev = "b7fdf494bef35db38313f8bcaf00686ce5b05325", default-features = false }
 goblin = "0.10"
+# the trait of the I2C devices on the bus, shared with the device models of driver crates
+i2c-target = "0.1"
 
 [dev-dependencies]
 defmt-decoder = "1.2"
+# the runner's `--emc2103`: the device model of the `emc2103` driver crate on I2C0
+emc2103 = { version = "0.1.1", default-features = false, features = ["model"] }

@@ -3,12 +3,21 @@
 An emulator of the Espressif ESP32-C6 on [rax](https://github.com/HexRaysSA/rax)'s RISC-V core, as
 a library: the high-power core, an RV32IMAC, with the chip's memory map, the flash behind its MMU,
 the boot ROM, and models of its peripherals, in virtual time (picoseconds). A board around it drives
-its pins, takes what its SPI controller and RMT send, and reads what the firmware prints on the USB
-Serial/JTAG port.
+its pins, takes what its SPI controller and RMT send, puts its devices on the I2C bus, and reads
+what the firmware prints on the USB Serial/JTAG port.
 
 It was made to run the [blit-demo](https://github.com/Georges760/blit-demo) firmware of Waveshare's
 ESP32-C6-LCD-1.47 and ESP32-C6-LCD-1.3 boards (esp-hal 1.2, esp-rtos, embassy) unmodified: their
 ST7789 over SPI2 and the GDMA, their WS2812 through the RMT, their BOOT button, their defmt log.
+Its test firmware (`test-firmware/`, esp-hal 1.3) checks the I2C controller.
+
+## Embedding
+
+A board puts its I2C devices on the bus with `periph().i2c0.attach(address, Box::new(device))`.
+A device implements `devices::i2c::I2cDevice`, the trait of the
+[`i2c-target`](https://crates.io/crates/i2c-target) crate, re-exported: the device models of driver
+crates (a `model` feature, as [`emc2103`](https://crates.io/crates/emc2103)'s) attach as they are.
+`devices::i2c::Registers` is a device of 256 byte registers.
 
 ## Booting
 
@@ -32,14 +41,30 @@ cargo run --release --example run -- --ms 3000 --press 9:1500 FIRMWARE.elf
 prints the firmware's defmt log (esp-println's frames on the USB Serial/JTAG port, decoded with
 the ELF's table) and what UART0 sends, the RMT's transmissions (as WS2812 colours), then a summary:
 the speed, the interrupts, the exceptions taken, what SPI2 sent. `--press PIN:MS` holds a pin low
-for 100 ms from that time (a button), `--unmodelled` reports the first access to each register not
-modelled, `--trace-mmio` every access, `--rom FILE` another ROM image (by default
+for 100 ms from that time (a button), `--i2c-regs ADDR` (repeatable, `0x50` or `80`) puts a device
+of 256 byte registers at that 7-bit address on I2C0, `--emc2103` the `emc2103` crate's model of an
+EMC2103-2 at 0x2E (its diodes at 35, 52.25 and 48.5 °C), either of them printing each transfer on
+the bus, `--unmodelled` reports the first access to each register not modelled, `--trace-mmio`
+every access, `--rom FILE` another ROM image (by default
 `../../upstream/qemu-espressif/pc-bios/esp32c6-rom.bin`).
 
 blit-demo on the ESP32-C6-LCD-1.47: esp-hal brings the CPU to 160 MHz from the PLL, esp-rtos
 starts on TIMG0 and the software interrupt, the ST7789 gets its set-up and the frames through SPI2
 and the GDMA, the RMT sends the LED's colour, BOOT changes the page; three seconds of virtual time
 in 6.8 s (58 MIPS, 0.44 of real time).
+
+The test firmware (esp-hal 1.3, esp-rtos 0.5, embassy; its own workspace, built with the devenv's
+`riscv32imac-unknown-none-elf` target):
+
+```sh
+devenv shell -- bash -c 'cd test-firmware && cargo build --release'
+cargo run --release --example run -- --ms 3500 --i2c-regs 0x50 --emc2103 \
+    test-firmware/target/riscv32imac-unknown-none-elf/release/esp32c6-rax-test
+```
+
+writes two registers at 0x50 and reads them back, reads at 0x51 where no device answers (a NACK
+of the address), then hands the bus to the `emc2103` driver, which identifies the EMC2103 at 0x2E
+and reads its three temperatures every second, all on I2C0's interrupts at 100 kHz.
 
 ## What is modelled
 
@@ -56,7 +81,7 @@ in 6.8 s (58 MIPS, 0.44 of real time).
 - **Interrupts**: the interrupt matrix (77 sources to the 31 lines), the PLIC_MX registers (enable,
   level or edge type, priority, threshold), INTPRI's software interrupts.
 - **Clocks**: PCR's SYSCLK, CPU, AHB and APB dividers (the crystal at 40 MHz, the PLL at 480 MHz,
-  RC_FAST), the timer groups', SPI2's and the RMT's clock selections; the analog I2C master, through
+  RC_FAST), the timer groups', SPI2's, the RMT's and I2C0's clock selections, I2C0's reset; the analog I2C master, through
   which the firmware sets the PLL up (its registers kept, the calibration done).
 - **SYSTIMER**: two 52-bit units at 16 MHz, three comparators (target and period), interrupts.
 - **TIMG0/1**: the 54-bit timer and its alarm, auto-reload, the main watchdog (interrupt stages;
@@ -76,6 +101,12 @@ in 6.8 s (58 MIPS, 0.44 of real time).
 - **USB Serial/JTAG**: the CDC-ACM port with a host attached (SOF frames), what the firmware writes
   out at once, what the host sends to read; `devices::usb_serial_jtag::Frames` separates
   esp-println's text from its defmt frames.
+- **I2C0** (master): the command list (RSTART, WRITE, READ, STOP, END) run against the devices on
+  the bus at their 7-bit addresses, an absent address not acknowledged, the master's NACK of the
+  last byte it reads, the TX and RX FIFOs (DATA and their windows) and FIFO_ST's pointers, the
+  interrupts (TRANS_COMPLETE, END_DETECT, NACK, ...) after the transfer's bus time at SCL's periods,
+  SR.BUS_BUSY meanwhile, the bus clear (SCL_RST_SLV_EN) and FSM_RST at once. Not the slave mode,
+  the timeouts, arbitration, 10-bit addresses, nor the low-power LP_I2C0.
 - **UART0/1**: sending, at once.
 - Registers that keep what is written, the first access to each reported: the other peripherals
   (PMU, LP_CLKRST, LP_AON, LP_WDT, EFUSE, MODEM, the radio's...). The LP timer's counter latches
